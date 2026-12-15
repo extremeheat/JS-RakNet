@@ -1,8 +1,11 @@
 import { Server, Client, EncapsulatedPacket } from '../src/index'
+import { Connection } from '../src/Connection'
 import ServerName from '../src/utils/ServerName'
 import crypto from 'crypto'
 import BinaryStream from '@jsprismarine/jsbinaryutils'
 import Reliability from '../src/protocol/reliability'
+import Identifiers from '../src/protocol/Identifiers'
+import Dgram from 'dgram'
 
 globalThis.debuggingRaknet = true
 
@@ -171,6 +174,104 @@ async function testOutOfOrder(server: Server, client: Client) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+function sendEncapsulated(connection: Connection, buffer: Buffer) {
+  const packet = new EncapsulatedPacket()
+  packet.reliability = 0
+  packet.buffer = buffer
+  connection.addEncapsulatedToQueue(packet, 1)
+}
+
+async function testMalformedPackets(server: Server, client: Client) {
+  const send = (buffer: Buffer) => sendEncapsulated(client.connection, buffer)
+
+  send(Buffer.from([Identifiers.ConnectedPing]))
+  send(Buffer.alloc(0))
+  client.sendBuffer(Buffer.from([Identifiers.AcknowledgePacket]))
+  client.sendBuffer(Buffer.from([Identifiers.NacknowledgePacket]))
+  const split = new EncapsulatedPacket()
+  split.reliability = 0
+  split.split = true
+  split.splitCount = 1
+  split.splitIndex = 1
+  split.splitID = 1
+  split.buffer = Buffer.from([Identifiers.ConnectedPing])
+  client.connection.addEncapsulatedToQueue(split, 1)
+  await sleep(100)
+
+  await new Promise((resolve) => {
+    server.once('encapsulated', (packet: EncapsulatedPacket) => {
+      if (!packet.buffer.equals(Buffer.from([0xfe, 0x42]))) {
+        throw new Error('Unexpected packet after malformed input')
+      }
+      resolve(true)
+    })
+    send(Buffer.from([0xfe, 0x42]))
+  })
+}
+
+async function testMalformedOfflinePackets(server: Server) {
+  const socket = Dgram.createSocket('udp4')
+  try {
+    for (const id of [Identifiers.UnconnectedPing, Identifiers.OpenConnectionRequest1, Identifiers.OpenConnectionRequest2]) {
+      await new Promise<void>((resolve, reject) => {
+        socket.send(Buffer.from([id]), server.port, '127.0.0.1', error => error ? reject(error) : resolve())
+      })
+    }
+  } finally {
+    socket.close()
+  }
+  await sleep(100)
+}
+
+async function testMalformedConnectionRequest(server: Server) {
+  const existing = new Set(server.connections.values())
+  let closed = false
+  const onClose = () => { closed = true }
+  server.on('closeConnection', onClose)
+  const sendConnectionRequest = Connection.prototype.sendConnectionRequest
+  Connection.prototype.sendConnectionRequest = function () {
+    sendEncapsulated(this, Buffer.from([Identifiers.ConnectionRequest]))
+  }
+
+  const client = new Client('127.0.0.1', server.port)
+  try {
+    await client.connect()
+    if (!client.connection) throw new Error('Probe did not reach the connection request')
+    await sleep(100)
+    const peer = [...server.connections.values()].find(connection => !existing.has(connection))
+    if (!peer) throw new Error('Server did not create the probe connection')
+    peer.update(peer.lastUpdate + 10001)
+    if (!server.running || server.connections.has(peer.address.hash) || closed) {
+      throw new Error('Timed-out peer stopped the listener, remained connected, or emitted a close event')
+    }
+  } finally {
+    server.removeListener('closeConnection', onClose)
+    Connection.prototype.sendConnectionRequest = sendConnectionRequest
+    client.running = false
+    client.socket.close()
+  }
+}
+
+async function testPeerDisconnect(server: Server, client: Client) {
+  const peer = server.connections.values().next().value as Connection
+  let closed: Connection
+  server.once('closeConnection', (connection: Connection) => { closed = connection })
+
+  sendEncapsulated(client.connection, Buffer.from([Identifiers.DisconnectNotification]))
+  await sleep(100)
+
+  if (!server.running || server.connections.has(peer.address.hash) || closed !== peer) {
+    throw new Error('Peer disconnect stopped the listener or missed the close event')
+  }
+
+  const probe = new Client('127.0.0.1', server.port)
+  try {
+    await new Promise<void>(resolve => probe.ping(() => resolve()))
+  } finally {
+    probe.socket.close()
+  }
+}
+
 // Script intended to test, it istantiate a new RakNet listener 
 async function test(hostname = '0.0.0.0', port = 19160) {
   const [server, client] = await createBasicClientServer(hostname, port)
@@ -180,6 +281,10 @@ async function test(hostname = '0.0.0.0', port = 19160) {
   console.log('============')
   await testOrdered(server, client)
   await sleep(100)
+  await testMalformedOfflinePackets(server)
+  await testMalformedConnectionRequest(server)
+  await testMalformedPackets(server, client)
+  await testPeerDisconnect(server, client)
   console.log('============')
   // await testOutOfOrder(server, client)
 }

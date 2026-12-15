@@ -10,6 +10,7 @@ import { DataPacket } from "./protocol/DataPacket"
 import EncapsulatedPacket from "./protocol/EncapsulatedPacket";
 import Identifiers from "./protocol/Identifiers";
 import NACK from "./protocol/NACK";
+import Packet from "./protocol/Packet";
 import NewIncomingConnection from "./protocol/NewIncomingConnection";
 import Reliability from "./protocol/reliability";
 import { Server } from "./Server";
@@ -78,7 +79,8 @@ export class Connection {
    * @param timestamp current tick time
    */
   update(timestamp: number) {
-    if (this.running && (this.lastUpdate + CONNECTION_TIMEOUT) < timestamp) {
+    if (!this.running) return
+    if ((this.lastUpdate + CONNECTION_TIMEOUT) < timestamp) {
       this.disconnect('timeout')
       return
     }
@@ -127,8 +129,16 @@ export class Connection {
   }
 
   disconnect(reason = 'unknown') {
-    this.state = Status.Disconnecting
-    this.listener.close(reason)
+    if (!this.running) return
+    this.running = false
+    const wasConnected = this.state === Status.Connected
+    this.state = Status.Disconnected
+    if (this.listener instanceof Server) {
+      this.listener.connections.delete(this.address.hash)
+      if (wasConnected) this.listener.emit('closeConnection', this, reason)
+    } else {
+      this.listener.close(reason)
+    }
   }
 
   recieve(buffer: Buffer) {
@@ -136,10 +146,22 @@ export class Connection {
     this.lastUpdate = Date.now()
   }
 
+  private decodePacket<T extends Packet>(packet: T, buffer: Buffer): T | null {
+    packet.buffer = buffer
+    try {
+      packet.decode()
+      return packet
+    } catch (error) {
+      this.inLog('Discarding malformed packet', error)
+      return null
+    }
+  }
+
   /**
    * Recieve online RakNet packets
    */
   receiveOnline(buffer: Buffer) {
+    if (!buffer.length) return
     const header = buffer.readUInt8()
 
     if ((header & BitFlags.Valid) == 0) {
@@ -155,9 +177,8 @@ export class Connection {
   }
 
   handleACK(buffer: Buffer) {
-    let packet = new ACK()
-    packet.buffer = buffer
-    packet.decode()
+    const packet = this.decodePacket(new ACK(), buffer)
+    if (!packet) return
 
     for (let seq of packet.packets) {
       if (this.recoveryList.has(seq)) {
@@ -168,9 +189,8 @@ export class Connection {
   }
 
   handleNACK(buffer) {
-    let packet = new NACK()
-    packet.buffer = buffer
-    packet.decode()
+    const packet = this.decodePacket(new NACK(), buffer)
+    if (!packet) return
     this.inLog('[raknet] -> NACK', packet.packets)
     for (let seq of packet.packets) {
       if (this.recoveryList.has(seq)) {
@@ -189,7 +209,8 @@ export class Connection {
   }
 
   handleDatagram(buffer) {
-    const dataPacket = DataPacket.from(buffer)
+    const dataPacket = this.decodePacket(new DataPacket(), buffer)
+    if (!dataPacket) return
     console.assert(dataPacket.sequenceNumber != null, 'Packet sequence number cannot be null')
     // this.inLog('Reading datagram', buffer, dataPacket)
 
@@ -232,6 +253,7 @@ export class Connection {
   }
 
   handleSplit(packet: EncapsulatedPacket) {
+    if (packet.splitCount < 1 || packet.splitIndex < 0 || packet.splitIndex >= packet.splitCount) return
     if (!this.splitPackets.has(packet.splitID)) {
       this.splitPackets.set(packet.splitID, new Map([[packet.splitIndex, packet]]))
     }
@@ -242,7 +264,12 @@ export class Connection {
     if (splitPacket.size === packet.splitCount) {
       const bufs: Buffer[] = []
       for (let i = 0; i < packet.splitCount; i++) {
-        bufs.push(splitPacket.get(i).buffer)
+        const part = splitPacket.get(i)
+        if (!part) {
+          this.splitPackets.delete(packet.splitID)
+          return
+        }
+        bufs.push(part.buffer)
       }
       const encapsulated = new EncapsulatedPacket()
       encapsulated.buffer = Buffer.concat(bufs)
@@ -262,6 +289,7 @@ export class Connection {
       return
     }
 
+    if (!packet.buffer.length) return
     const id = packet.buffer.readUInt8()
 
     // this.inLog('--> Encapsulated, h id', id, this.state, Status.Connecting)
@@ -272,7 +300,8 @@ export class Connection {
           this.inLog('got connection request')
           this.handleConnectionRequest(packet.buffer)
         } else if (id === Identifiers.NewIncomingConnection && this.listener.server) {
-          const pak = NewIncomingConnection.from(packet.buffer)
+          const pak = this.decodePacket(new NewIncomingConnection(), packet.buffer)
+          if (!pak) return
 
           const serverAddress = this.listener.socket.address()
           // debug('incoming connection', serverAddress, pak.address)
@@ -281,7 +310,7 @@ export class Connection {
             this.listener.emit('openConnection', this)
           }
         } else if (id === Identifiers.ConnectionRequestAccepted && this.listener.client) {
-          await this.handleConnectionRequestAccepted(packet.buffer)
+          if (!await this.handleConnectionRequestAccepted(packet.buffer)) return
           this.inLog('Connected!')
           this.state = Status.Connected
           this.listener.emit('connected', this)
@@ -299,11 +328,10 @@ export class Connection {
   }
 
   async handleConnectionRequestAccepted(buffer: Buffer) {
-    if (this.listener instanceof Server) return
+    if (this.listener instanceof Server) return false
     this.inLog('Connection accepted')
-    let dataPacket = new ConnectionRequestAccepted()
-    dataPacket.buffer = buffer
-    dataPacket.decode()
+    const dataPacket = this.decodePacket(new ConnectionRequestAccepted(), buffer)
+    if (!dataPacket) return false
 
     const pk = new NewIncomingConnection()
     pk.address = this.listener.address
@@ -320,10 +348,12 @@ export class Connection {
     sendPacket.buffer = pk.buffer
 
     this.addToQueue(sendPacket, Priority.Immediate)
+    return true
   }
 
   async handleConnectionRequest(buffer: Buffer) {
-    const dataPacket = ConnectionRequest.from(buffer)
+    const dataPacket = this.decodePacket(new ConnectionRequest(), buffer)
+    if (!dataPacket) return
 
     let pk = new ConnectionRequestAccepted()
     pk.clientAddress = this.address
@@ -340,9 +370,8 @@ export class Connection {
   }
 
   async handleConnectedPing(buffer: Buffer) {
-    let dataPacket = new ConnectedPing()
-    dataPacket.buffer = buffer
-    dataPacket.decode()
+    const dataPacket = this.decodePacket(new ConnectedPing(), buffer)
+    if (!dataPacket) return
 
     let pk = new ConnectedPong()
     pk.clientTimestamp = dataPacket.clientTimestamp
@@ -370,7 +399,8 @@ export class Connection {
 
   handleConnectedPong(buffer) {
     if (this.listener instanceof Server) return
-    const pk = ConnectedPong.from(buffer)
+    const pk = this.decodePacket(new ConnectedPong(), buffer)
+    if (!pk) return
 
     this.listener.lastPong = BigInt(pk.serverTimestamp || Date.now())
   }

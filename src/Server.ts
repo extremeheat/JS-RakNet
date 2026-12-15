@@ -11,6 +11,7 @@ import IncompatibleProtocolVersion from './protocol/IncompatibleProtocolVersion'
 import OpenConnectionReply1 from './protocol/OpenConnectionReply1'
 import OpenConnectionReply2 from './protocol/OpenConnectionReply2'
 import UnconnectedPing from './protocol/UnconnectedPing'
+import OfflinePacket from './protocol/OfflinePacket'
 import InetAddress from './utils/InetAddress'
 const debug = require('debug')('raknet')
 
@@ -68,23 +69,37 @@ export class Server extends EventEmitter {
   }
 
   handle(buffer: Buffer, sender: InetAddress) {
+    if (!buffer.length) return
     const header = buffer.readUInt8()  // Read packet header to recognize packet type
 
     if (this.connections.has(sender.hash)) {
       const connection = this.connections.get(sender.hash)
       connection.recieve(buffer)
     } else { // Offline
+      let response: Buffer
       switch (header) {
         case Identifiers.UnconnectedPing:
-          this.sendBuffer(this.handleUnconnectedPing(buffer), sender)
+          response = this.handleUnconnectedPing(buffer)
           break
         case Identifiers.OpenConnectionRequest1:
-          this.sendBuffer(this.handleOpenConnectionRequest1(buffer), sender)
+          response = this.handleOpenConnectionRequest1(buffer)
           break
         case Identifiers.OpenConnectionRequest2:
-          this.sendBuffer(this.handleOpenConnectionRequest2(buffer, sender), sender)
+          response = this.handleOpenConnectionRequest2(buffer, sender)
           break
       }
+      if (response) this.sendBuffer(response, sender)
+    }
+  }
+
+  private decodeOfflinePacket<T extends OfflinePacket>(packet: T, buffer: Buffer): T | null {
+    packet.buffer = buffer
+    try {
+      packet.decode()
+      return packet.isValid() ? packet : null
+    } catch (error) {
+      this.inLog('Discarding malformed offline packet', error)
+      return null
     }
   }
 
@@ -99,15 +114,8 @@ export class Server extends EventEmitter {
 
   handleUnconnectedPing(buffer) {
     // Decode server packet
-    const decodedPacket = new UnconnectedPing()
-    decodedPacket.buffer = buffer
-    decodedPacket.decode()
-
-    // Check packet validity
-    // To refactor
-    if (!decodedPacket.isValid()) {
-      throw new Error('Received an invalid offline message')
-    }
+    const decodedPacket = this.decodeOfflinePacket(new UnconnectedPing(), buffer)
+    if (!decodedPacket) return null
 
     // Encode response
     const packet = new UnconnectedPong()
@@ -126,15 +134,8 @@ export class Server extends EventEmitter {
 
   handleOpenConnectionRequest1(buffer) {
     // Decode server packet
-    const decodedPacket = new OpenConnectionRequest1()
-    decodedPacket.buffer = buffer
-    decodedPacket.decode()
-
-    // Check packet validity
-    // To refactor
-    if (!decodedPacket.isValid()) {
-      throw new Error('Received an invalid offline message')
-    }
+    const decodedPacket = this.decodeOfflinePacket(new OpenConnectionRequest1(), buffer)
+    if (!decodedPacket) return null
 
     if (decodedPacket.protocol !== RAKNET_PROTOCOL) {
       const packet = new IncompatibleProtocolVersion()
@@ -155,15 +156,8 @@ export class Server extends EventEmitter {
 
   handleOpenConnectionRequest2(buffer, address: InetAddress) {
     // Decode server packet
-    const decodedPacket = new OpenConnectionRequest2()
-    decodedPacket.buffer = buffer
-    decodedPacket.decode()
-
-    // Check packet validity
-    // To refactor
-    if (!decodedPacket.isValid()) {
-      throw new Error('Received an invalid offline message')
-    }
+    const decodedPacket = this.decodeOfflinePacket(new OpenConnectionRequest2(), buffer)
+    if (!decodedPacket) return null
 
     // Encode response
     const packet = new OpenConnectionReply2()
